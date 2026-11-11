@@ -11,640 +11,618 @@
 // =============================================================================
 // Authors: Erol Lale
 // =============================================================================
+// Node-to-triangle frictional interface element (ChNodeFEAxyz or
+// ChNodeFEAxyzrot nodes, not mixed in one element).
+// =============================================================================
+//
 
 #include "chrono_ldpm/ChElementFrictionalInterface.h"
+#include "chrono_ldpm/ChLDPMFace.h"
+#include "chrono_ldpm/ChMeshSurfaceLDPM.h"
+
+#include "chrono/fea/ChTetrahedronFace.h"
+#include "chrono/fea/ChLinkNodeFrame.h"
+#include "chrono/physics/ChLinkMate.h"
 #include "chrono/utils/ChUtilsGeometry.h"
 
-using namespace chrono;
-using namespace chrono::fea;
-
+#include <cmath>
+#include <stdexcept>
 
 namespace chrono {
 namespace ldpm {
 
-ChElementFrictionalInterface::ChElementFrictionalInterface() : spring_k(1.0), damper_r(0.01) {
-    nodes.resize(4);
-	Un_1.setZero(12);
-	DUn_1.setZero(12);
+namespace {
+
+inline bool IsFiniteVec(const ChVector3d& v) {
+    return std::isfinite(v.x()) && std::isfinite(v.y()) && std::isfinite(v.z());
 }
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// Closest point on a triangle
+// -----------------------------------------------------------------------------
+
+// Voronoi-region closest point, also returning the barycentric weights of the
+// returned point. Keeping the weights and the closest point consistent matters:
+// the penetration is measured to the CLAMPED point, so extrapolated
+// plane-projection weights would apply the contact force outside the element.
+ChVector3d ClosestPointOnTriangle(const ChVector3d& P,
+                                  const ChVector3d& A,
+                                  const ChVector3d& B,
+                                  const ChVector3d& C,
+                                  double& w1,
+                                  double& w2,
+                                  double& w3) {
+    ChVector3d AB = B - A;
+    ChVector3d AC = C - A;
+    ChVector3d AP = P - A;
+
+    double d1 = AB.Dot(AP);
+    double d2 = AC.Dot(AP);
+    if (d1 <= 0.0 && d2 <= 0.0) {
+        w1 = 1.0; w2 = 0.0; w3 = 0.0;
+        return A;
+    }
+
+    ChVector3d BP = P - B;
+    double d3 = AB.Dot(BP);
+    double d4 = AC.Dot(BP);
+    if (d3 >= 0.0 && d4 <= d3) {
+        w1 = 0.0; w2 = 1.0; w3 = 0.0;
+        return B;
+    }
+
+    double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        double v = d1 / (d1 - d3);
+        w1 = 1.0 - v; w2 = v; w3 = 0.0;
+        return A + v * AB;
+    }
+
+    ChVector3d CP = P - C;
+    double d5 = AB.Dot(CP);
+    double d6 = AC.Dot(CP);
+    if (d6 >= 0.0 && d5 <= d6) {
+        w1 = 0.0; w2 = 0.0; w3 = 1.0;
+        return C;
+    }
+
+    double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        double w = d2 / (d2 - d6);
+        w1 = 1.0 - w; w2 = 0.0; w3 = w;
+        return A + w * AC;
+    }
+
+    double va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        w1 = 0.0; w2 = 1.0 - w; w3 = w;
+        return B + w * (C - B);
+    }
+
+    double denom = 1.0 / (va + vb + vc);
+    double v = vb * denom;
+    double w = vc * denom;
+    w1 = 1.0 - v - w;
+    w2 = v;
+    w3 = w;
+    return A + AB * v + AC * w;
+}
+
+ChVector3d ClosestPointOnTriangle(const ChVector3d& P, const ChVector3d& A, const ChVector3d& B, const ChVector3d& C) {
+    double w1, w2, w3;
+    return ClosestPointOnTriangle(P, A, B, C, w1, w2, w3);
+}
+
+// -----------------------------------------------------------------------------
+// Construction / nodes
+// -----------------------------------------------------------------------------
+
+ChElementFrictionalInterface::ChElementFrictionalInterface() {}
 
 ChElementFrictionalInterface::~ChElementFrictionalInterface() {}
 
-void ChElementFrictionalInterface::SetNodes(std::shared_ptr<ChNodeFEAxyz> nodeA, std::shared_ptr<ChNodeFEAxyz> nodeB, 
-							std::shared_ptr<ChNodeFEAxyz> nodeC, std::shared_ptr<ChNodeFEAxyz> nodeP) {
-    nodes[0] = nodeA;
-    nodes[1] = nodeB;
-	nodes[2] = nodeC;
-    nodes[3] = nodeP;
-    std::vector<ChVariables*> mvars;
-    mvars.push_back(&nodes[0]->Variables());
-    mvars.push_back(&nodes[1]->Variables());
-	mvars.push_back(&nodes[2]->Variables());
-    mvars.push_back(&nodes[3]->Variables());
-    Kmatr.SetVariables(mvars);
-	
-	bool is_into;
-    ChVector3d p_projected;
-    double d = utils::PointTrianglePlaneDistance(nodes[3]->GetPos(), nodes[0]->pos, nodes[1]->pos, nodes[2]->pos, N2, N3, is_into, p_projected);
-	N1=1.-N2-N3;
-	Un_1.setZero(12);
-	DUn_1.setZero(12);	
+void ChElementFrictionalInterface::SetNodes(std::shared_ptr<ChNodeFEAxyz> nodeA,
+                                            std::shared_ptr<ChNodeFEAxyz> nodeB,
+                                            std::shared_ptr<ChNodeFEAxyz> nodeC,
+                                            std::shared_ptr<ChNodeFEAxyz> nodeP) {
+    use_rot = false;
+    nodes_xyz = {{nodeA, nodeB, nodeC, nodeP}};
+    nodes_rot = {};
+    InitNodes();
 }
 
+void ChElementFrictionalInterface::SetNodes(std::shared_ptr<ChNodeFEAxyzrot> nodeA,
+                                            std::shared_ptr<ChNodeFEAxyzrot> nodeB,
+                                            std::shared_ptr<ChNodeFEAxyzrot> nodeC,
+                                            std::shared_ptr<ChNodeFEAxyzrot> nodeP) {
+    use_rot = true;
+    nodes_rot = {{nodeA, nodeB, nodeC, nodeP}};
+    nodes_xyz = {};
+    InitNodes();
+}
+
+void ChElementFrictionalInterface::InitNodes() {
+    for (int i = 0; i < 4; ++i) {
+        if (!NodeBase(i))
+            throw std::invalid_argument("ChElementFrictionalInterface::SetNodes: null node");
+    }
+
+    std::vector<ChVariables*> mvars;
+    LoadableGetVariables(mvars);
+    Kmatr.SetVariables(mvars);
+
+    Un_1 = {};
+    slip_inc = 0;
+
+    UpdateContactGeometry();
+}
+
+ChVector3d ChElementFrictionalInterface::GetNodePos(unsigned int n) const {
+    return use_rot ? nodes_rot[n]->GetPos() : nodes_xyz[n]->GetPos();
+}
+
+ChVector3d ChElementFrictionalInterface::GetNodePosDt(unsigned int n) const {
+    return use_rot ? nodes_rot[n]->GetPosDt() : nodes_xyz[n]->GetPosDt();
+}
+
+void ChElementFrictionalInterface::CommitNodePositions() {
+    for (unsigned int i = 0; i < 4; ++i)
+        Un_1[i] = GetNodePos(i);
+}
+
+// -----------------------------------------------------------------------------
+// Contact geometry
+// -----------------------------------------------------------------------------
+
+// Single source of truth for the contact geometry of this element.
+// Called from SetNodes(), SetupInitial() and Update(). Chrono calls Update()
+// through StateSolveCorrection() on every Newton iteration, so the geometry
+// tracks the current iterate within a step. Degenerate or non-finite geometry is
+// rejected here instead of being allowed to propagate NaN into the residual.
+void ChElementFrictionalInterface::UpdateContactGeometry() {
+    geometry_valid = false;
+
+    const ChVector3d posA = GetNodePos(0);
+    const ChVector3d posB = GetNodePos(1);
+    const ChVector3d posC = GetNodePos(2);
+    const ChVector3d posP = GetNodePos(3);
+
+    ChVector3d e1 = posB - posA;
+    ChVector3d e2 = posC - posA;
+    ChVector3d e1Xe2 = reverse ? Vcross(e2, e1) : Vcross(e1, e2);
+
+    if (!IsFiniteVec(e1Xe2) || !IsFiniteVec(posA) || !IsFiniteVec(posB) || !IsFiniteVec(posC) ||
+        !IsFiniteVec(posP)) {
+        return;
+    }
+    const double area2 = e1Xe2.Length();  // twice the face area
+    if (!std::isfinite(area2) || area2 <= 0.0) {
+        return;
+    }
+
+    ChVector3d n = e1Xe2.GetNormalized();
+    ChVector3d t1 = e1.GetNormalized();
+    // Inverted / strongly distorted face: the current normal points against the
+    // reference one, so the penetration sign would be wrong. Fall back to the
+    // reference normal and re-orthogonalize the tangent against it.
+    if (n0.Length2() > 0 && Vdot(n, n0) <= 0.0) {
+        n = n0;
+        t1 = e1 - Vdot(e1, n) * n;
+        if (t1.Length() < 1e-12 * e1.Length() || t1.Length() == 0.0)
+            t1 = (std::abs(n.x()) < 0.9) ? Vcross(n, VECT_X) : Vcross(n, VECT_Y);
+        t1.Normalize();
+        n_flipped_normal++;
+    }
+    ChVector3d t2 = Vcross(n, t1).GetNormalized();
+    if (!IsFiniteVec(n) || !IsFiniteVec(t1) || !IsFiniteVec(t2)) {
+        return;
+    }
+    contact_plane.SetFromDirectionAxes(n, t1, t2);
+
+    // Closest point on the triangle plus the barycentric weights used to
+    // distribute the contact force to nodes A, B, C.
+    ChVector3d PosClosest;
+    if (clamp_weights) {
+        double w1 = 0.0, w2 = 0.0, w3 = 0.0;
+        PosClosest = ClosestPointOnTriangle(posP, posA, posB, posC, w1, w2, w3);
+        if (!std::isfinite(w1) || !std::isfinite(w2) || !std::isfinite(w3)) {
+            return;
+        }
+        N1 = w1;
+        N2 = w2;
+        N3 = w3;
+    } else {
+        bool is_into = false;
+        ChVector3d p_projected;
+        (void)utils::PointTriangleDistance(posP, posA, posB, posC, N2, N3, is_into, p_projected);
+        if (!std::isfinite(N2) || !std::isfinite(N3)) {
+            return;
+        }
+        N1 = 1.0 - N2 - N3;
+        PosClosest = ClosestPointOnTriangle(posP, posA, posB, posC);
+    }
+    double pen = Vdot(posP - PosClosest, n);
+    if (!std::isfinite(pen) || !IsFiniteVec(PosClosest)) {
+        return;
+    }
+
+    penetration = pen;
+    geometry_valid = true;
+}
+
+void ChElementFrictionalInterface::SetupInitial(ChSystem* system) {
+    UpdateContactGeometry();
+
+    // Scale the penalty once. Default: by sqrt(face area). For node-to-surface
+    // use (slave node P on a master face) SetPenaltyArea() gives the slave
+    // node's tributary area instead, so k = k_per_area * A_trib does not depend
+    // on the master mesh size.
+    if (penalty_area > 0.0)
+        spring_k *= penalty_area;
+    else if (geometry_valid)
+        spring_k *= std::sqrt(Vcross(GetNodePos(1) - GetNodePos(0), GetNodePos(2) - GetNodePos(0)).Length());
+
+    if (geometry_valid)
+        n0 = contact_plane.GetAxisX();
+
+    // The incremental baseline is the initial configuration, so the first
+    // ComputeInternalForces() sees a zero displacement increment.
+    CommitNodePositions();
+}
 
 void ChElementFrictionalInterface::Update() {
-    // parent class update:
     ChElementGeneric::Update();
-
-    // always keep updated the rotation matrix A:
-    //this->UpdateRotation();
+    UpdateContactGeometry();
 }
 
-
+// -----------------------------------------------------------------------------
+// ChLoadable
+// -----------------------------------------------------------------------------
 
 void ChElementFrictionalInterface::LoadableGetStateBlockPosLevel(int block_offset, ChState& mD) {
-    mD.segment(block_offset + 0, 3) = nodes[0]->GetPos().eigen();
-    mD.segment(block_offset + 3, 3) = nodes[1]->GetPos().eigen();
-    mD.segment(block_offset + 6, 3) = nodes[2]->GetPos().eigen();
-    mD.segment(block_offset + 9, 3) = nodes[3]->GetPos().eigen();
-    
+    for (int i = 0; i < 4; ++i) {
+        const int off = block_offset + i * NdofX();
+        mD.segment(off, 3) = GetNodePos(i).eigen();
+        if (use_rot)
+            mD.segment(off + 3, 4) = nodes_rot[i]->GetRot().eigen();
+    }
 }
 
 void ChElementFrictionalInterface::LoadableGetStateBlockVelLevel(int block_offset, ChStateDelta& mD) {
-    mD.segment(block_offset + 0, 3) = nodes[0]->GetPosDt().eigen();
-    mD.segment(block_offset + 3, 3) = nodes[1]->GetPosDt().eigen();
-    mD.segment(block_offset + 6, 3) = nodes[2]->GetPosDt().eigen();
-    mD.segment(block_offset + 9, 3) = nodes[3]->GetPosDt().eigen();
+    for (int i = 0; i < 4; ++i) {
+        const int off = block_offset + i * NdofW();
+        mD.segment(off, 3) = GetNodePosDt(i).eigen();
+        if (use_rot)
+            mD.segment(off + 3, 3) = nodes_rot[i]->GetAngVelLocal().eigen();
+    }
 }
 
 void ChElementFrictionalInterface::LoadableStateIncrement(const unsigned int off_x,
-                                                ChState& x_new,
-                                                const ChState& x,
-                                                const unsigned int off_v,
-                                                const ChStateDelta& Dv) {
-    for (int i = 0; i < 4; ++i) {
-        nodes[i]->NodeIntStateIncrement(off_x + i * 3, x_new, x, off_v + i * 3, Dv);
-    }
+                                                          ChState& x_new,
+                                                          const ChState& x,
+                                                          const unsigned int off_v,
+                                                          const ChStateDelta& Dv) {
+    for (unsigned int i = 0; i < 4; ++i)
+        NodeBase(i)->NodeIntStateIncrement(off_x + i * NdofX(), x_new, x, off_v + i * NdofW(), Dv);
 }
 
 void ChElementFrictionalInterface::LoadableGetVariables(std::vector<ChVariables*>& mvars) {
-    for (int i = 0; i < nodes.size(); ++i)
-        mvars.push_back(&this->nodes[i]->Variables());
-}
-
-
-void ChElementFrictionalInterface::GetStateBlock(ChVectorDynamic<>& mD) {
-    mD.setZero(this->GetNumCoordsPosLevel());
-    mD.segment(0, 3) = this->nodes[0]->GetPos().eigen();
-    mD.segment(3, 3) = this->nodes[1]->GetPos().eigen();
-	mD.segment(6, 3) = this->nodes[2]->GetPos().eigen();
-    mD.segment(9, 3) = this->nodes[3]->GetPos().eigen();
-}
-
-void ChElementFrictionalInterface::ComputeKRMmatricesGlobal(ChMatrixRef H, double Kfactor, double Rfactor, double Mfactor) {
-    assert((H.rows() == 12) && (H.cols() == 12));
-	H.block(0, 0, 12, 12).setZero();
-	if (Kfactor){
-		double commonfactor = this->spring_k*Kfactor;	
-		ChVector3d posA = nodes[0]->GetPos();
-		ChVector3d posB = nodes[1]->GetPos();
-		ChVector3d posC = nodes[2]->GetPos();
-		ChVector3d posP = nodes[3]->GetPos();
-		
-		// Triangle normal and tangents
-		ChVector3d e1 = posB - posA;
-		ChVector3d e2 = posC - posA;
-		ChVector3d n = Vcross(e2, e1).GetNormalized();
-		ChVector3d t1 = e1.GetNormalized();
-		ChVector3d t2 = Vcross(n, t1).GetNormalized();
-		
-		Eigen::Matrix3d P = commonfactor * (
-			n.eigen() * n.eigen().transpose() +
-			t1.eigen() * t1.eigen().transpose() +
-			t2.eigen() * t2.eigen().transpose()    
-		);			
-		
-		// Fill the 3x3 blocks
-		std::vector<double> N = {N1, N2, N3};
-		for (int i = 0; i < 3; ++i) {
-			for (int j = 0; j < 3; ++j) {
-				H.block<3,3>(i*3, j*3) += N[i] * N[j] * P;
-			}
-			H.block<3,3>(i*3, 9) -= N[i] * P;     // interaction with P
-			H.block<3,3>(9, i*3) -= N[i] * P;     // interaction with P
-		}
-		H.block<3,3>(9,9) += P;		
-				
-	}	
-   
-}
-
-
-void ChElementFrictionalInterface::ComputeInternalForces(ChVectorDynamic<>& Fi) {
-		assert(Fi.size() == 12);
-		ChVectorDynamic<> mD;
-		GetStateBlock(mD);
-		//std::cout<<"mD: "<<mD<<std::endl;
-		DUn_1=mD-Un_1;
-		Un_1=mD;
-		// Get the positions of the nodes
-        ChVector3d posA = nodes[0]->GetPos();
-        ChVector3d posB = nodes[1]->GetPos();
-        ChVector3d posC = nodes[2]->GetPos();
-        ChVector3d posP = nodes[3]->GetPos();
-		
-		//std::cout<<"posA: "<<posA<<"\t";
-		//std::cout<<"posB: "<<posB<<"\t";
-		//std::cout<<"posC: "<<posC<<"\t";
-		//
-		/*ChVector3d posA0 = nodes[0]->GetX0();
-        ChVector3d posB0 = nodes[1]->GetX0();
-        ChVector3d posC0 = nodes[2]->GetX0();
-        ChVector3d posP0 = nodes[3]->GetX0();*/
-		
-        // Triangle normal and tangents
-        ChVector3d e1 = posB - posA;
-        ChVector3d e2 = posC - posA;
-        ChVector3d n = Vcross(e1, e2).GetNormalized();
-		//
-		
-			ChVector3d t1 = e1.GetNormalized();
-			ChVector3d t2 = Vcross(n, t1).GetNormalized();		
-		   // Relative displacement at the center node (P)
-			ChVector3d vP = DUn_1.segment(9, 3); //(posP-posP0);
-			ChVector3d vABC = (DUn_1.segment(0, 3) * N1 + DUn_1.segment(3, 3) * N2 + DUn_1.segment(6, 3) * N3 ) ;		
-			ChVector3d v_rel = (vP - vABC);		
-			// Displacement components in local link directions		
-			double vn = Vdot(v_rel, n);
-			double vt1 = Vdot(v_rel, t1);
-			double vt2 = Vdot(v_rel, t2);	
-			slip_t += pow(vt1*vt1+vt2*vt2,0.5);
-			//std::cout<<"N1: "<<N1<<"\tN2: "<<N2<<"\tN3: "<<N3<<std::endl;
-			//std::cout<<"n: "<<n<<"\tt1: "<<t1<<"\tt2: "<<t2<<std::endl;
-			//std::cout<<"vP: "<<vP<<"\tvABC: "<<vABC<<"\tv_rel: "<<v_rel<<std::endl;
-			
-			// Normal force estimation 
-			double F_normal = std::min(0.0,Vdot(Force, n) + spring_k * vn );
-			//ChVector3d reaction=mconstraint-> GetReactionOnNode();			
-			// tangential forces estimation
-			double F_t1 =  Vdot(Force, t1) + spring_k  * vt1;
-			double F_t2 =  Vdot(Force, t2) + spring_k  * vt2;
-			//
-			double mu = GetCurrentFrictionCoefficient(slip_t);	
-			//Length of tangential forces
-			double ft = pow(F_t1*F_t1+F_t2*F_t2, 0.5);
-			// Allowed maximum tangential force
-			double ft_max = mu * std::max(0.,-F_normal);			
-			//
-			// Apply Coulomb's Law for friction
-			if (ft > ft_max && ft > 1e-10) {								
-				F_t1 *= ft_max / ft;
-				F_t2 *= ft_max / ft;			
-			}
-			//
-			// convert interaction forces from local to global axis
-			Force = F_normal *n + F_t1 * t1 +  F_t2 * t2;
-			//
-			Fi.segment(0, 3) = N1 * Force.eigen();
-			Fi.segment(3, 3) = N2 * Force.eigen();	
-			Fi.segment(6, 3) = N3 * Force.eigen();
-			Fi.segment(9, 3) = -Force.eigen();
-		
-}
-
-
-
-ChVector3d ChElementFrictionalInterface::GetCurrentForce() {    
-    return Force;
-}
-
-bool ChElementFrictionalInterface::CreateInteractionNodeToTriFace(ChSystem& sys, std::shared_ptr<ChMesh>& my_mesh, std::shared_ptr<ChMeshSurface> m_surface, std::shared_ptr<ChNodeFEAxyz> m_node, double max_dist=1e-4){
-	int iface=0;	
-	for (const auto& face : m_surface->GetFaces()) {  
-		auto face_tetra = std::dynamic_pointer_cast<ChTetrahedronFace>(face);		
-        if ( face_tetra ) {
-				iface++;
-				
-				double val, u, v, w;
-				bool is_into;
-				ChVector3d p_projected;
-				//
-				// Get face nodes
-				//
-				auto node0 = std::static_pointer_cast<ChNodeFEAxyz>(face_tetra->GetNode(0));
-				auto node1 = std::static_pointer_cast<ChNodeFEAxyz>(face_tetra->GetNode(1));
-				auto node2 = std::static_pointer_cast<ChNodeFEAxyz>(face_tetra->GetNode(2)); 
-				//
-				// coordinate of the nodes
-				//
-				ChVector3d p0 = node0->GetPos();
-				ChVector3d p1 = node1->GetPos();
-				ChVector3d p2 = node2->GetPos();            
-				//
-				//std::cout<< "pN: "<<m_node->GetPos()<<std::endl;
-				ChVector3d pN = m_node->GetPos(); 
-				
-				// check if node is on the surface
-                val = chrono::utils::PointTrianglePlaneDistance(
-					pN, p0, p1, p2, u, v, is_into, p_projected);
-				
-				val = fabs(val);
-				
-				w = 1 - u - v;
-				if (!is_into)                
-					val += std::max(0.0, -u) + std::max(0.0, -v) + std::max(0.0, -w);
-				
-				if (val < max_dist) {  					
-									
-					//
-					// create fritional interface element between nodeP and nodes of triangular surface
-					//
-					auto interface1 = chrono_types::make_shared<ChElementFrictionalInterface>();	
-					interface1->SetNodes(node0, node1, node2, m_node);	
-					interface1->SetSpringCoefficient(spring_k);  
-					interface1->SetInitialFrictionCoefficient(mu0);
-					interface1->SetDynamicFrictionCoefficient(mudyn);
-					my_mesh->AddElement(interface1);
-					
-					
-					//
-					return true;
-					
-				}   	    	
-    	    	continue;
-    	    }
-            
-        }
-        //// TODO: other types of elements
-    
-	
-	
-	//std::cout<<"Unseccesful "<<m_node->GetPos()<<"\n";				
-    return false; 
-
-}
-
-void ChElementFrictionalInterface::CreateInteractionNodeToBody(ChSystem& sys, std::shared_ptr<ChMesh>& my_mesh, std::vector<std::shared_ptr<ChNodeFEAbase>> node_list, std::shared_ptr<ChBody> m_body){
-	auto mmeshsurf_bot = chrono_types::make_shared<ChMeshSurface>();
-		my_mesh->AddMeshSurface(mmeshsurf_bot);
-		mmeshsurf_bot->AddFacesFromNodeSet(node_list);
-		
-		std::vector< std::shared_ptr<ChNodeFEAxyz> > bot_mid_nodes;
-		for (const auto& face : mmeshsurf_bot->GetFaces()) {
-			if (face) {
-				auto Lface=std::dynamic_pointer_cast<ChTetrahedronFace>(face);
-				// Access the vertices of the face				
-				ChVector3d v1 = Lface->GetNode(0)->GetPos();  // First vertex
-				ChVector3d v2 = Lface->GetNode(1)->GetPos();  // Second vertex
-				ChVector3d v3 = Lface->GetNode(2)->GetPos();  // Third vertex
-				//
-				// create a node at the center of triangle and insert into system
-				//
-				ChVector3d P = (v1+v2+v3)/3;
-				auto nodeP = chrono_types::make_shared<ChNodeFEAxyz>(P);				
-				my_mesh->AddNode(nodeP);
-				// tie the nodeP to Chbody surface				
-				auto constraintP = chrono_types::make_shared<ChLinkNodeFrame>();
-				constraintP->Initialize(nodeP, m_body);  // body to be connected to
-				sys.Add(constraintP);
-				//
-				// create fritional interface element between nodeP and nodes of triangular surface
-				//
-				auto interface1 = chrono_types::make_shared<ChElementFrictionalInterface>();	
-				interface1->SetNodes(Lface->GetNode(0), Lface->GetNode(1), Lface->GetNode(2), nodeP);	
-				interface1->SetSpringCoefficient(spring_k);  
-				interface1->SetInitialFrictionCoefficient(mu0);
-				interface1->SetDynamicFrictionCoefficient(mudyn);
-				interface1->SetConstraint(constraintP);
-				my_mesh->AddElement(interface1);
-				//
-				
-			}
-		}
-}
-
-
-////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////
-
-ChElementFrictionalInterfaceRot::ChElementFrictionalInterfaceRot() : spring_k(1.0), damper_r(0.01) {
-    nodes.resize(4);
-	Un_1.setZero(24);
-	DUn_1.setZero(24);
-}
-
-ChElementFrictionalInterfaceRot::~ChElementFrictionalInterfaceRot() {}
-
-void ChElementFrictionalInterfaceRot::SetNodes(std::shared_ptr<ChNodeFEAxyzrot> nodeA, std::shared_ptr<ChNodeFEAxyzrot> nodeB, 
-							std::shared_ptr<ChNodeFEAxyzrot> nodeC, std::shared_ptr<ChNodeFEAxyzrot> nodeP) {
-    nodes[0] = nodeA;
-    nodes[1] = nodeB;
-	nodes[2] = nodeC;
-    nodes[3] = nodeP;
-    std::vector<ChVariables*> mvars;
-    mvars.push_back(&nodes[0]->Variables());
-    mvars.push_back(&nodes[1]->Variables());
-	mvars.push_back(&nodes[2]->Variables());
-    mvars.push_back(&nodes[3]->Variables());
-    Kmatr.SetVariables(mvars);
-	
-	bool is_into;
-    ChVector3d p_projected;
-    double d = utils::PointTrianglePlaneDistance(nodes[3]->GetPos(), nodes[0]->GetPos(), nodes[1]->GetPos(), nodes[2]->GetPos(), N2, N3, is_into, p_projected);
-	N1=1-N2-N3;
-	Un_1.setZero(24);
-	DUn_1.setZero(24);
-	//std::cout<<"N1: "<<N1<<"\tN2: "<<N2<<"\tN3: "<<N3<<std::endl;
-}
-
-
-void ChElementFrictionalInterfaceRot::Update() {
-    // parent class update:
-    ChElementGeneric::Update();
-
-    // always keep updated the rotation matrix A:
-    //this->UpdateRotation();
-}
-
-
-
-
-void ChElementFrictionalInterfaceRot::LoadableGetStateBlockPosLevel(int block_offset, ChState& mD) {
-   
-	mD.segment(block_offset + 0, 3) = nodes[0]->GetPos().eigen();
-    mD.segment(block_offset + 3, 4) = nodes[0]->GetRot().eigen();
-    //
-    mD.segment(block_offset + 7, 3) = nodes[1]->GetPos().eigen();
-    mD.segment(block_offset + 10, 4) = nodes[1]->GetRot().eigen();
-    //
-    mD.segment(block_offset + 14, 3) = nodes[2]->GetPos().eigen();
-    mD.segment(block_offset + 17, 4) = nodes[2]->GetRot().eigen();
-    //
-    mD.segment(block_offset + 21, 3) = nodes[3]->GetPos().eigen();
-    mD.segment(block_offset + 24, 4) = nodes[3]->GetRot().eigen();
-		
-    
-}
-
-void ChElementFrictionalInterfaceRot::LoadableGetStateBlockVelLevel(int block_offset, ChStateDelta& mD) {
-    
-	mD.segment(block_offset + 0, 3) = nodes[0]->GetPosDt().eigen();
-    mD.segment(block_offset + 3, 3) = nodes[0]->GetAngVelLocal().eigen();
-    //
-    mD.segment(block_offset + 6, 3) = nodes[1]->GetPosDt().eigen();
-    mD.segment(block_offset + 9, 3) = nodes[1]->GetAngVelLocal().eigen();
-    //
-    mD.segment(block_offset + 12, 3) = nodes[2]->GetPosDt().eigen();
-    mD.segment(block_offset + 15, 3) = nodes[2]->GetAngVelLocal().eigen();
-    //
-    mD.segment(block_offset + 18, 3) = nodes[3]->GetPosDt().eigen();
-    mD.segment(block_offset + 21, 3) = nodes[3]->GetAngVelLocal().eigen();	
-	
-}
-
-void ChElementFrictionalInterfaceRot::LoadableStateIncrement(const unsigned int off_x,
-                                                ChState& x_new,
-                                                const ChState& x,
-                                                const unsigned int off_v,
-                                                const ChStateDelta& Dv) {
     for (int i = 0; i < 4; ++i) {
-        nodes[i]->NodeIntStateIncrement(off_x + i * 7, x_new, x, off_v + i * 6, Dv);
+        if (use_rot)
+            mvars.push_back(&nodes_rot[i]->Variables());
+        else
+            mvars.push_back(&nodes_xyz[i]->Variables());
     }
 }
 
-void ChElementFrictionalInterfaceRot::LoadableGetVariables(std::vector<ChVariables*>& mvars) {
-    for (int i = 0; i < nodes.size(); ++i)
-        mvars.push_back(&this->nodes[i]->Variables());
+void ChElementFrictionalInterface::GetStateBlock(ChVectorDynamic<>& mD) {
+    mD.setZero(GetNumCoordsPosLevel());
+    for (int i = 0; i < 4; ++i)
+        mD.segment(i * NdofW(), 3) = GetNodePos(i).eigen();
 }
 
+// -----------------------------------------------------------------------------
+// Contact law
+// -----------------------------------------------------------------------------
 
-void ChElementFrictionalInterfaceRot::GetStateBlock(ChVectorDynamic<>& mD) {
-    mD.setZero(this->GetNumCoordsPosLevel());
-    mD.segment(0, 3) = this->nodes[0]->GetPos().eigen();
-    mD.segment(6, 3) = this->nodes[1]->GetPos().eigen();
-	mD.segment(12, 3) = this->nodes[2]->GetPos().eigen();
-    mD.segment(18, 3) = this->nodes[3]->GetPos().eigen();
+ChVector3d ChElementFrictionalInterface::RelativeDisplacementIncrement() const {
+    ChVector3d du[4];
+    for (unsigned int i = 0; i < 4; ++i)
+        du[i] = GetNodePos(i) - Un_1[i];
+    return du[3] - (du[0] * N1 + du[1] * N2 + du[2] * N3);
 }
 
-void ChElementFrictionalInterfaceRot::ComputeKRMmatricesGlobal(ChMatrixRef H, double Kfactor, double Rfactor, double Mfactor) {
-    assert((H.rows() == 24) && (H.cols() == 24));
-	H.block(0, 0, 24, 24).setZero();
-	if (Kfactor){
-		double commonfactor = this->spring_k * Kfactor;
-		ChVector3d posA = nodes[0]->GetPos();
-		ChVector3d posB = nodes[1]->GetPos();
-		ChVector3d posC = nodes[2]->GetPos();
-		ChVector3d posP = nodes[3]->GetPos();
-		
-		// Triangle normal and tangents
-		ChVector3d e1 = posB - posA;
-		ChVector3d e2 = posC - posA;
-		ChVector3d n = Vcross(e2, e1).GetNormalized();
-		ChVector3d t1 = e1.GetNormalized();
-		ChVector3d t2 = Vcross(n, t1).GetNormalized();
-		
-		Eigen::Matrix3d P = commonfactor * (
-			n.eigen() * n.eigen().transpose() +
-			t1.eigen() * t1.eigen().transpose() +
-			t2.eigen() * t2.eigen().transpose()    
-		);			
-		
-		// Fill the 3x3 blocks
-		std::vector<double> N = {N1, N2, N3};
-		for (int i = 0; i < 3; ++i) {
-			for (int j = 0; j < 3; ++j) {
-				H.block<3,3>(i*6, j*6) += N[i] * N[j] * P;					
-			}
-			H.block<3,3>(i*6, 18) -= N[i] * P;     
-			H.block<3,3>(18, i*6) -= N[i] * P;     
-		}
-		H.block<3,3>(18,18) += P;			
-	}
-	
-	
-	
-   
+// Contact law at the current iterate (compression-only penalty normal spring +
+// spring-slider friction with return mapping). Used by both the residual and
+// the tangent, so they always agree on the active set.
+void ChElementFrictionalInterface::EvalContact(ContactEval& ce) {
+    ce = ContactEval();
+
+    // Un_1 is NOT updated here: it is committed in ElementUpdateEndStep() at the
+    // end of the accepted time step, so repeated evaluations during Newton
+    // iterations all measure the increment from the same baseline.
+    ChVector3d t1 = contact_plane.GetAxisY();
+    ChVector3d t2 = contact_plane.GetAxisZ();
+
+    ChVector3d du_rel = RelativeDisplacementIncrement();
+    double dut1 = Vdot(du_rel, t1);
+    double dut2 = Vdot(du_rel, t2);
+
+    // Open gap: no force (compression only).
+    if (penetration >= 0)
+        return;
+
+    ce.active = true;
+    ce.F_normal = spring_k * penetration;  // < 0
+    const double kt_spring = spring_k * kt_ratio;
+    ce.mu = GetCurrentFrictionCoefficient(slip_t);
+    double ft_max = ce.mu * (-ce.F_normal);
+
+    // Persistent elastic tangential spring (spring-slider): the committed
+    // elastic displacement uel_* is not reset every step, so elastic
+    // loading/unloading stores and returns energy; sliding dissipates only the
+    // plastic slip part.
+    ce.tel1 = uel_t1 + dut1;
+    ce.tel2 = uel_t2 + dut2;
+    double tel = std::sqrt(ce.tel1 * ce.tel1 + ce.tel2 * ce.tel2);
+
+    // ft_max == 0 (mu = 0) is free sliding, not sticking
+    if (tel > 0 && kt_spring * tel > ft_max) {
+        ce.slide = true;
+        ce.scl = ft_max / (kt_spring * tel);
+    } else {
+        ce.slide = false;
+        ce.scl = 1.0;
+    }
+    ce.F_t1 = kt_spring * ce.tel1 * ce.scl;
+    ce.F_t2 = kt_spring * ce.tel2 * ce.scl;
 }
 
+void ChElementFrictionalInterface::ComputeKRMmatricesGlobal(ChMatrixRef H,
+                                                            double Kfactor,
+                                                            double Rfactor,
+                                                            double Mfactor) {
+    const int nw = (int)GetNumCoordsPosLevel();
+    assert((H.rows() == nw) && (H.cols() == nw));
+    H.setZero();
+    if (!Kfactor)
+        return;
 
-void ChElementFrictionalInterfaceRot::ComputeInternalForces(ChVectorDynamic<>& Fi) {
-		assert(Fi.size() == 24);
-		ChVectorDynamic<> mD;
-		GetStateBlock(mD);
-		DUn_1=mD-Un_1;
-		Un_1=mD;
-			
-		// Get the positions of the nodes
-        ChVector3d posA = nodes[0]->GetPos();
-        ChVector3d posB = nodes[1]->GetPos();
-        ChVector3d posC = nodes[2]->GetPos();
-        ChVector3d posP = nodes[3]->GetPos();
-		//std::cout<<"PosP: "<<posP<<std::endl;
-		ChVector3d posA0 = nodes[0]->GetX0().GetPos();
-        ChVector3d posB0 = nodes[1]->GetX0().GetPos();
-        ChVector3d posC0 = nodes[2]->GetX0().GetPos();
-        ChVector3d posP0 = nodes[3]->GetX0().GetPos();
-				
-        // Triangle normal and tangents
-        ChVector3d e1 = posB - posA;
-        ChVector3d e2 = posC - posA;
-        ChVector3d n = Vcross(e2, e1).GetNormalized();		
-        ChVector3d t1 = e1.GetNormalized();
-        ChVector3d t2 = Vcross(n, t1).GetNormalized();		
-        // Relative displacement at the center node (P)
-        ChVector3d vP = DUn_1.segment(18, 3); //(posP-posP0);
-        ChVector3d vABC = (DUn_1.segment(0, 3) * N1 + DUn_1.segment(6, 3) * N2 + DUn_1.segment(12, 3) * N3 ) ;		
-        ChVector3d v_rel = (vP - vABC);
-		
-        // Displacement components in local link directions		
-		double vn = Vdot(v_rel, n);
-        double vt1 = Vdot(v_rel, t1);
-        double vt2 = Vdot(v_rel, t2);
-		slip_t += pow(vt1*vt1+vt2*vt2,0.5);		
-		// Normal force estimation 
-        double F_normal = std::min(0.0,Vdot(Force, n) + spring_k * vn );
-		//ChVector3d reaction=mconstraint-> GetReaction1().force;
-		// tangential forces estimation 
-		double F_t1 =  Vdot(Force, t1) + spring_k  * vt1;
-		double F_t2 =  Vdot(Force, t2) + spring_k  * vt2;
-		
-		double mu = GetCurrentFrictionCoefficient(slip_t);
-		//Length of tangential forces
-        double ft = pow(F_t1*F_t1+F_t2*F_t2, 0.5);
-        double ft_max = mu * std::max(0.,-F_normal); // allowed maximum tangential force
-		//
-        // Apply Coulomb's Law for friction
-        if (ft > ft_max && ft > 1e-10) {	
-            F_t1 *= ft_max / ft;
-			F_t2 *= ft_max / ft;			
+    // contact_plane/penetration are refreshed by Update(), which Chrono calls
+    // through StateSolveCorrection() on every Newton iteration.
+    if (!geometry_valid)
+        return;
+
+    // The stiffness is kept also for an open gap (zero residual force): every
+    // element starts exactly at pen = 0, and dropping K there leaves Newton blind
+    // to the contact closing. The tangential part is the elastic spring also
+    // while sliding, unless SetConsistentFrictionTangent(true).
+    Eigen::Vector3d n = contact_plane.GetAxisX().eigen();
+    Eigen::Vector3d t1 = contact_plane.GetAxisY().eigen();
+    Eigen::Vector3d t2 = contact_plane.GetAxisZ().eigen();
+
+    const double kt_spring = spring_k * kt_ratio;
+    Eigen::Matrix3d M = spring_k * (n * n.transpose()) + kt_spring * (t1 * t1.transpose() + t2 * t2.transpose());
+
+    // Consistent linearization of the return map while sliding,
+    // Ft = ft_max e with ft_max = mu (-k pen) and e = tel/|tel|:
+    //   dFt/dut  = ft_max/|tel| (I_t - e e')     (in the tangent plane)
+    //   dFt/dpen = -mu k e                        (unsymmetric coupling)
+    if (consistent_friction) {
+        ContactEval ce;
+        EvalContact(ce);
+        if (ce.active && ce.slide) {
+            double tel = std::sqrt(ce.tel1 * ce.tel1 + ce.tel2 * ce.tel2);
+            Eigen::Vector3d e = (ce.tel1 * t1 + ce.tel2 * t2) / tel;
+            double ft_max = ce.mu * (-ce.F_normal);
+            Eigen::Matrix3d Pt = t1 * t1.transpose() + t2 * t2.transpose();
+            M = spring_k * (n * n.transpose()) + (ft_max / tel) * (Pt - e * e.transpose()) -
+                ce.mu * spring_k * (e * n.transpose());
         }
-		
-		// convert interaction forces from local to global axis
-		Force = F_normal *n + F_t1 * t1 +  F_t2 * t2;
-		//
-		Fi.segment(0, 3) = N1 * Force.eigen();
-		Fi.segment(3, 3).setZero();
-		Fi.segment(6, 3) = N2 * Force.eigen();	
-		Fi.segment(9, 3).setZero();
-		Fi.segment(12, 3) = N3 * Force.eigen();
-		Fi.segment(15, 3).setZero();
-		Fi.segment(18, 3) = -Force.eigen();	
-		Fi.segment(21, 3).setZero();
+    }
+    M *= Kfactor;
+
+    // Fi(base i) = N_i Force, Fi(P) = -Force  ->  K = -dFi/du
+    // Translational DOFs of node i start at i*NdofW(); rotations get nothing.
+    const int nd = (int)NdofW();
+    const int oP = 3 * nd;
+    const double N[3] = {N1, N2, N3};
+    for (int i = 0; i < 3; ++i) {
+        const int oi = i * nd;
+        for (int j = 0; j < 3; ++j)
+            H.block<3, 3>(oi, j * nd) += N[i] * N[j] * M;
+        H.block<3, 3>(oi, oP) -= N[i] * M;
+        H.block<3, 3>(oP, oi) -= N[i] * M;
+    }
+    H.block<3, 3>(oP, oP) += M;
 }
 
-ChVector3d ChElementFrictionalInterfaceRot::GetCurrentForce() {    
-    return Force;
+void ChElementFrictionalInterface::ComputeInternalForces(ChVectorDynamic<>& Fi) {
+    const int nw = (int)GetNumCoordsPosLevel();
+    assert(Fi.size() == nw);
+    Fi.setZero(nw);
+
+    // Geometry is refreshed by Update() on every Newton iteration.
+    if (!geometry_valid)
+        return;  // degenerate/non-finite element contributes nothing
+
+    ChVector3d n = contact_plane.GetAxisX();
+    ChVector3d t1 = contact_plane.GetAxisY();
+    ChVector3d t2 = contact_plane.GetAxisZ();
+
+    ContactEval ce;
+    EvalContact(ce);
+
+    if (ce.active) {
+        uel_t1_iter = ce.tel1 * ce.scl;
+        uel_t2_iter = ce.tel2 * ce.scl;
+        slip_inc = std::sqrt(ce.tel1 * ce.tel1 + ce.tel2 * ce.tel2) * (1.0 - ce.scl);
+        Ft_norm = std::sqrt(ce.F_t1 * ce.F_t1 + ce.F_t2 * ce.F_t2);
+        Force = ce.F_normal * n + ce.F_t1 * t1 + ce.F_t2 * t2;
+    } else {
+        // Contact lost: unload the tangential spring, otherwise it reappears
+        // preloaded at zero relative displacement (force jump without work).
+        uel_t1_iter = 0.0;
+        uel_t2_iter = 0.0;
+        slip_inc = 0.0;
+        Ft_norm = 0.0;
+        Force = {0, 0, 0};
+    }
+
+    // translational DOFs only; rotational entries (if any) stay zero
+    const int nd = (int)NdofW();
+    Fi.segment(0 * nd, 3) = N1 * Force.eigen();
+    Fi.segment(1 * nd, 3) = N2 * Force.eigen();
+    Fi.segment(2 * nd, 3) = N3 * Force.eigen();
+    Fi.segment(3 * nd, 3) = -Force.eigen();
 }
 
-bool ChElementFrictionalInterfaceRot::CreateInteractionNodeToTriFace(ChSystem& sys, std::shared_ptr<ChMesh>& my_mesh, std::shared_ptr<ChMeshSurface> m_surface, std::shared_ptr<ChNodeFEAxyzrot> m_node, double max_dist=1e-4){
-	int iface=0;
-	for (const auto& face : m_surface->GetFaces()) {  
-		auto face_tetra = std::dynamic_pointer_cast<chrono::ldpm::ChLDPMFace>(face);		
-        if ( face_tetra ) {
-				double val, u, v, w;
-				bool is_into;
-				ChVector3d p_projected;
-				//
-				iface++;
-				//
-				// Get face nodes
-				//
-				auto node0 = std::static_pointer_cast<ChNodeFEAxyzrot>(face_tetra->GetNode(0));
-				auto node1 = std::static_pointer_cast<ChNodeFEAxyzrot>(face_tetra->GetNode(1));
-				auto node2 = std::static_pointer_cast<ChNodeFEAxyzrot>(face_tetra->GetNode(2)); 
-				//
-				// coordinate of the nodes
-				//
-				ChVector3d p0 = node0->GetPos();
-				ChVector3d p1 = node1->GetPos();
-				ChVector3d p2 = node2->GetPos();            
-				//
-				//std::cout<< "pN: "<<m_node->GetPos()<<std::endl;
-				ChVector3d pN = m_node->GetPos();            
-				// check if node is on the surface
-                val = chrono::utils::PointTrianglePlaneDistance(
-					pN, p0, p1, p2, u, v, is_into, p_projected);				
-				
-				val = fabs(val);
-				
-				w = 1 - u - v;
-				if (!is_into)                
-					val += std::max(0.0, -u) + std::max(0.0, -v) + std::max(0.0, -w);
-				
-				if (val < max_dist) {  					
-					
-					//
-					// create fritional interface element between nodeP and nodes of triangular surface
-					//
-					auto interface1 = chrono_types::make_shared<ChElementFrictionalInterfaceRot>();	
-					interface1->SetNodes(node0, node1, node2, m_node);	
-					interface1->SetSpringCoefficient(spring_k);  
-					interface1->SetInitialFrictionCoefficient(mu0);
-					interface1->SetDynamicFrictionCoefficient(mudyn);
-					my_mesh->AddElement(interface1);
-					//
-					
-					
-				}   	    	
-    	    	return true;
-    	    }
-            
+// Commit the incremental/history state once the step is accepted.
+void ChElementFrictionalInterface::ElementUpdateEndStep(double time) {
+    // frictional dissipation of the accepted increment: |Ft| * d(slip) >= 0
+    diss_t += Ft_norm * slip_inc;
+    slip_t += slip_inc;
+    slip_inc = 0;
+    uel_t1 = uel_t1_iter;
+    uel_t2 = uel_t2_iter;
+    CommitNodePositions();
+}
+
+// -----------------------------------------------------------------------------
+// Builders
+// -----------------------------------------------------------------------------
+
+std::shared_ptr<ChElementFrictionalInterface> ChElementFrictionalInterface::CloneParameters() const {
+    auto el = chrono_types::make_shared<ChElementFrictionalInterface>();
+    el->SetSpringCoefficient(spring_k);
+    el->SetTangentialStiffnessRatio(kt_ratio);
+    el->SetInitialFrictionCoefficient(mu0);
+    el->SetDynamicFrictionCoefficient(mudyn);
+    el->SetS0Coefficient(s0);
+    el->SetClampWeights(clamp_weights);
+    return el;
+}
+
+bool ChElementFrictionalInterface::CreateInteractionNodeToTriFace(ChSystem& sys,
+                                                                  std::shared_ptr<ChMesh>& my_mesh,
+                                                                  std::shared_ptr<ChMeshSurface> m_surface,
+                                                                  std::shared_ptr<ChNodeFEAbase> m_node,
+                                                                  double max_dist,
+                                                                  bool reverse) {
+    auto node_rot = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(m_node);
+    auto node_xyz = std::dynamic_pointer_cast<ChNodeFEAxyz>(m_node);
+    if (!node_rot && !node_xyz)
+        throw std::invalid_argument(
+            "ChElementFrictionalInterface::CreateInteractionNodeToTriFace: node must be ChNodeFEAxyz or "
+            "ChNodeFEAxyzrot");
+
+    const ChVector3d pN = node_rot ? node_rot->GetPos() : node_xyz->GetPos();
+
+    // distance from pN to the triangle (plane distance + out-of-triangle penalty)
+    auto tri_distance = [&pN](const ChVector3d& p0, const ChVector3d& p1, const ChVector3d& p2) {
+        double u, v;
+        bool is_into;
+        ChVector3d p_projected;
+        double val = std::fabs(utils::PointTriangleDistance(pN, p0, p1, p2, u, v, is_into, p_projected));
+        double w = 1 - u - v;
+        if (!is_into)
+            val += std::max(0.0, -u) + std::max(0.0, -v) + std::max(0.0, -w);
+        return val;
+    };
+
+    for (const auto& face : m_surface->GetFaces()) {
+        std::shared_ptr<ChElementFrictionalInterface> el;
+        if (node_rot) {
+            auto f = std::dynamic_pointer_cast<ChLDPMFace>(face);
+            if (!f)
+                continue;
+            if (tri_distance(f->GetNode(0)->GetPos(), f->GetNode(1)->GetPos(), f->GetNode(2)->GetPos()) >= max_dist)
+                continue;
+            el = CloneParameters();
+            el->FlipFaceDir(reverse);
+            el->SetNodes(f->GetNode(0), f->GetNode(1), f->GetNode(2), node_rot);
+        } else {
+            auto f = std::dynamic_pointer_cast<ChTetrahedronFace>(face);
+            if (!f)
+                continue;
+            if (tri_distance(f->GetNode(0)->GetPos(), f->GetNode(1)->GetPos(), f->GetNode(2)->GetPos()) >= max_dist)
+                continue;
+            el = CloneParameters();
+            el->FlipFaceDir(reverse);
+            el->SetNodes(f->GetNode(0), f->GetNode(1), f->GetNode(2), node_xyz);
         }
-        //// TODO: other types of elements
-    
-	
-	
-	//std::cout<<"Unseccesful "<<m_node->GetPos()<<"\n";				
-    return false; 
-
+        my_mesh->AddElement(el);
+        return true;
+    }
+    return false;
 }
 
-void ChElementFrictionalInterfaceRot::CreateInteractionNodeToBody(ChSystem& sys, std::shared_ptr<ChMesh>& my_mesh, std::vector<std::shared_ptr<ChNodeFEAbase>> node_list, std::shared_ptr<ChBody> m_body){
-	auto mmeshsurf_bot = chrono_types::make_shared<chrono::ldpm::ChMeshSurfaceLDPM>();
-		my_mesh->AddMeshSurface(mmeshsurf_bot);
-		mmeshsurf_bot->AddFacesFromNodeSet(node_list);
-		int constnum=0;
-		std::vector< std::shared_ptr<ChNodeFEAxyzrot> > bot_mid_nodes;
-		for (const auto& face : mmeshsurf_bot->GetFaces()) {
-			if (face) {
-				auto Lface=std::dynamic_pointer_cast<chrono::ldpm::ChLDPMFace>(face);
-				// Access the vertices of the face
-				ChVector3d v1 = Lface->GetNode(0)->GetPos();  // First vertex
-				ChVector3d v2 = Lface->GetNode(1)->GetPos();  // Second vertex
-				ChVector3d v3 = Lface->GetNode(2)->GetPos();  // Third vertex
-				//
-				// create a node at the center of triangle and insert into system
-				//
-				ChVector3d P = (v1+v2+v3)/3;
-				auto nodeP = chrono_types::make_shared<ChNodeFEAxyzrot>(ChFrame<>(P,QUNIT));
-				my_mesh->AddNode(nodeP);
-				// tie the nodeP to Chbody surface				
-				auto constraintP = chrono_types::make_shared<ChLinkMateGeneric>(true, true, true, true, true, true);
-				constraintP->Initialize(nodeP, m_body, false, nodeP->Frame(), nodeP->Frame());  // body to be connected to
-				sys.Add(constraintP);
-				constnum++;
-				//
-				// create fritional interface element between nodeP and nodes of triangular surface
-				//
-				auto interface1 = chrono_types::make_shared<ChElementFrictionalInterfaceRot>();	
-				interface1->SetNodes(Lface->GetNode(0), Lface->GetNode(1), Lface->GetNode(2), nodeP);				
-				interface1->SetSpringCoefficient(spring_k);  
-				//interface1->SetConstraint(constraintP);
-				interface1->SetInitialFrictionCoefficient(mu0);
-				interface1->SetDynamicFrictionCoefficient(mudyn);
-				my_mesh->AddElement(interface1);
-				//
-				
-			}
-		}
-		std::cout<<"constnum: "<<constnum<<std::endl;
+std::vector<std::shared_ptr<ChLinkBase>> ChElementFrictionalInterface::CreateInteractionNodeToBody(ChSystem& sys,
+                                                               std::shared_ptr<ChMesh>& my_mesh,
+                                                               std::vector<std::shared_ptr<ChNodeFEAbase>> node_list,
+                                                               std::shared_ptr<ChBody> m_body,
+                                                               bool reverse) {
+    std::vector<std::shared_ptr<ChLinkBase>> links;
+    if (node_list.empty())
+        return links;
+
+    const bool rot = (std::dynamic_pointer_cast<ChNodeFEAxyzrot>(node_list.front()) != nullptr);
+
+    if (rot) {
+        // LDPM mesh: 6-DOF face nodes, 6-DOF centroid node tied in translation
+        auto msurf = chrono_types::make_shared<ChMeshSurfaceLDPM>();
+        my_mesh->AddMeshSurface(msurf);
+        msurf->AddFacesFromNodeSet(node_list);
+
+        for (const auto& face : msurf->GetFaces()) {
+            auto f = std::dynamic_pointer_cast<ChLDPMFace>(face);
+            if (!f)
+                continue;
+            ChVector3d P = (f->GetNode(0)->GetPos() + f->GetNode(1)->GetPos() + f->GetNode(2)->GetPos()) / 3.0;
+            auto nodeP = chrono_types::make_shared<ChNodeFEAxyzrot>(ChFrame<>(P, QUNIT));
+            nodeP->SetMass(0);
+            my_mesh->AddNode(nodeP);
+
+            auto constraintP = chrono_types::make_shared<ChLinkMateGeneric>(true, true, true, false, false, false);
+            constraintP->Initialize(nodeP, m_body, false, nodeP->Frame(), nodeP->Frame());
+            sys.Add(constraintP);
+
+            auto el = CloneParameters();
+            el->FlipFaceDir(reverse);
+            el->SetNodes(f->GetNode(0), f->GetNode(1), f->GetNode(2), nodeP);
+            my_mesh->AddElement(el);
+            links.push_back(constraintP);
+        }
+    } else {
+        // tetrahedral mesh: 3-DOF face nodes, 3-DOF centroid node
+        auto msurf = chrono_types::make_shared<ChMeshSurface>();
+        my_mesh->AddMeshSurface(msurf);
+        msurf->AddFacesFromNodeSet(node_list);
+
+        for (const auto& face : msurf->GetFaces()) {
+            auto f = std::dynamic_pointer_cast<ChTetrahedronFace>(face);
+            if (!f)
+                continue;
+            ChVector3d P = (f->GetNode(0)->GetPos() + f->GetNode(1)->GetPos() + f->GetNode(2)->GetPos()) / 3.0;
+            auto nodeP = chrono_types::make_shared<ChNodeFEAxyz>(P);
+            my_mesh->AddNode(nodeP);
+
+            auto constraintP = chrono_types::make_shared<ChLinkNodeFrame>();
+            constraintP->Initialize(nodeP, m_body);
+            sys.Add(constraintP);
+
+            auto el = CloneParameters();
+            el->FlipFaceDir(reverse);
+            el->SetNodes(f->GetNode(0), f->GetNode(1), f->GetNode(2), nodeP);
+            my_mesh->AddElement(el);
+            links.push_back(constraintP);
+        }
+    }
+    return links;
 }
 
-
-
-
-
-
-}  // end namespace fea
+}  // end namespace ldpm
 }  // end namespace chrono
