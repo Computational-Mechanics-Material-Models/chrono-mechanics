@@ -28,6 +28,9 @@ SET(Chrono_WOOD_SOURCES
     ChLinkNodeNodeRot.cpp
     ChRepresentedVolumeElement.cpp
     delaunator.cpp
+	ChWoodViscoelasticity.cpp
+	ChWoodCoupling.cpp
+	ChFlowDataProvider.cpp
 )
 
 SET(Chrono_WOOD_HEADERS
@@ -50,6 +53,9 @@ SET(Chrono_WOOD_HEADERS
     ChLinkNodeNodeRot.h
     ChRepresentedVolumeElement.h
     delaunator.h
+	ChWoodViscoelasticity.h
+	ChWoodCoupling.h
+	ChFlowDataProvider.h
 )
 
 SOURCE_GROUP("" FILES 

@@ -81,6 +81,7 @@ void ChNodeFEAxyzPPP::NodeIntStateScatter(const unsigned int off_x,
 
 void ChNodeFEAxyzPPP::NodeIntStateGatherAcceleration(const unsigned int off_a, ChStateDelta& a) {
     // a(off_a) = P_dtdt; // NOT NEEDED?
+    a.segment(off_a, 3).setZero();
 }
 
 void ChNodeFEAxyzPPP::NodeIntStateScatterAcceleration(const unsigned int off_a, const ChStateDelta& a) {
